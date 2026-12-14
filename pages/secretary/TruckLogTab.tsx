@@ -24,6 +24,7 @@
 //   5) 운임 자동적용: 출발지·도착지가 예전에 운임을 넣은 구간과 같으면(좌표 500m 이내, 좌표가 없으면 이름) 가장 최근
 //      운임(공급가)을 운임 칸에 채운다. 운임을 직접 고치거나, 수정하려고 불러온 줄에 이미 운임이 있으면 덮어쓰지 않는다.
 //   6) 예상 운임 (e): 운임이 비어 있는 구간은 운임을 넣은 다른 구간(화주·거리 기준)으로 예상 운임을 계산해 "(e)"로 표시한다.
+//      2026-12-01(상차일) 이전 구간은 추정하지 않는다 (ESTIMATE_FROM).
 //      DB에는 저장하지 않고 화면에서만 계산하므로, 실제 운임을 입력하면 (e) 대신 실제 값이 보인다.
 //      일계·월계·요약의 운임 합계에는 예상 운임도 포함한다 (합계 옆 (e) 표시, 툴팁에 실제/예상 내역).
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -142,6 +143,9 @@ type FreightRow = Pick<Trip, "trip_date" | "origin" | "origin_x" | "origin_y" | 
 //   거리 유사도: exp(−|ln(거리/참고거리)|/0.35) — 거리 1.4배 차이면 약 0.38
 //   1,000원 단위 반올림. 거리가 없으면 화주가 같은 구간 운임 평균만 쓴다.
 type Estimate = { amount: number; basis: string };
+// 예상 운임은 이 날짜(상차일)부터의 구간에만 표시한다. 11월 이전 구간은 운임이 비어 있어도 추정하지 않는다
+// (그 달의 운임 기록은 다른 구간 추정의 참고 데이터로는 그대로 쓴다).
+const ESTIMATE_FROM = "2026-12-01";
 const companyKey = (name: string) => {
   const first = name.trim().split(/[\s(]+/)[0] ?? "";
   return normName(first.length >= 2 ? first : name);
@@ -407,7 +411,7 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
   const estimates = useMemo(() => {
     const m = new Map<number, Estimate>();
     trips.forEach(t => {
-      if (t.freight != null) return;
+      if (t.freight != null || t.trip_date < ESTIMATE_FROM) return;
       const e = estimateFreight(t, freightBook);
       if (e) m.set(t.id, e);
     });
