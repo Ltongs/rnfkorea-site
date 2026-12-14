@@ -23,6 +23,9 @@
 //   4) 표에서 줄을 누르면 입력줄로 불러와 수정, 일자 칸의 "+ 구간"은 그 날짜로 구간 추가
 //   5) 운임 자동적용: 출발지·도착지가 예전에 운임을 넣은 구간과 같으면(좌표 500m 이내, 좌표가 없으면 이름) 가장 최근
 //      운임(공급가)을 운임 칸에 채운다. 운임을 직접 고치거나, 수정하려고 불러온 줄에 이미 운임이 있으면 덮어쓰지 않는다.
+//   6) 예상 운임 (e): 운임이 비어 있는 구간은 운임을 넣은 다른 구간(화주·거리 기준)으로 예상 운임을 계산해 "(e)"로 표시한다.
+//      DB에는 저장하지 않고 화면에서만 계산하므로, 실제 운임을 입력하면 (e) 대신 실제 값이 보인다.
+//      일계·월계·요약의 운임 합계에는 예상 운임도 포함한다 (합계 옆 (e) 표시, 툴팁에 실제/예상 내역).
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabase";
 
@@ -128,7 +131,58 @@ const samePoint = (an: string, ax: number | null, ay: number | null, bn: string,
   ax != null && ay != null && bx != null && by != null
     ? straightKm(Number(ax), Number(ay), Number(bx), Number(by)) < 0.5
     : normName(an) === normName(bn);
-type FreightRow = Pick<Trip, "trip_date" | "origin" | "origin_x" | "origin_y" | "destination" | "dest_x" | "dest_y" | "freight">;
+type FreightRow = Pick<Trip, "trip_date" | "origin" | "origin_x" | "origin_y" | "destination" | "dest_x" | "dest_y" | "freight" | "distance_km">;
+
+// ── 예상 운임 (e) ─────────────────────────────────────────────────────────────
+// 운임이 없는 구간의 운임을 운임이 있는 구간들로 추정한다.
+//   1) 출발지·도착지가 같은 구간이 있으면 그 최근 운임
+//   2) 아니면 운임 구간마다 가중치 = 화주 유사도 × 거리 유사도 로 상위 8건을 골라
+//      각 운임을 거리 비율로 환산(운임 × (거리/참고거리)^0.7 — 장거리일수록 km당 운임이 낮아지는 점 반영)해 가중평균
+//   화주 유사도: 같은 상차지(출발지) 3 > 같은 회사(상호 첫 단어) 상차 2 > 같은 하차지(도착지) 1.5 > 무관 0.3
+//   거리 유사도: exp(−|ln(거리/참고거리)|/0.35) — 거리 1.4배 차이면 약 0.38
+//   1,000원 단위 반올림. 거리가 없으면 화주가 같은 구간 운임 평균만 쓴다.
+type Estimate = { amount: number; basis: string };
+const companyKey = (name: string) => {
+  const first = name.trim().split(/[\s(]+/)[0] ?? "";
+  return normName(first.length >= 2 ? first : name);
+};
+const shipperScore = (t: Trip, r: FreightRow) => {
+  if (samePoint(t.origin, t.origin_x, t.origin_y, r.origin, r.origin_x, r.origin_y)) return 3;
+  if (companyKey(t.origin) === companyKey(r.origin)) return 2;
+  if (samePoint(t.destination, t.dest_x, t.dest_y, r.destination, r.dest_x, r.dest_y)) return 1.5;
+  return 0.3;
+};
+const estimateFreight = (t: Trip, book: FreightRow[]): Estimate | null => {
+  const refs = book.filter(r => r.freight != null && Number(r.freight) > 0);
+  if (!refs.length) return null;
+  const same = refs.find(r => samePoint(t.origin, t.origin_x, t.origin_y, r.origin, r.origin_x, r.origin_y)
+    && samePoint(t.destination, t.dest_x, t.dest_y, r.destination, r.dest_x, r.dest_y));
+  if (same) return { amount: Number(same.freight), basis: `동일 구간 운임 (${labelDate(same.trip_date)})` };
+  const d = Number(t.distance_km) || 0;
+  const roundK = (v: number) => Math.round(v / 1000) * 1000;
+  if (d <= 0) {
+    const shipper = refs.filter(r => shipperScore(t, r) >= 2);
+    if (!shipper.length) return null;
+    const avg = shipper.reduce((a, r) => a + Number(r.freight), 0) / shipper.length;
+    return { amount: roundK(avg), basis: `거리 없음 · 같은 화주 ${shipper.length}건 평균` };
+  }
+  const scored = refs
+    .filter(r => Number(r.distance_km) > 0)
+    .map(r => {
+      const dc = Number(r.distance_km);
+      const s = shipperScore(t, r);
+      const w = s * Math.exp(-Math.abs(Math.log(d / dc)) / 0.35);
+      return { r, s, w, v: Number(r.freight) * Math.pow(d / dc, 0.7) };
+    })
+    .sort((a, b) => b.w - a.w)
+    .slice(0, 8);
+  const W = scored.reduce((a, x) => a + x.w, 0);
+  if (!scored.length || W <= 0) return null;
+  const amount = roundK(scored.reduce((a, x) => a + x.w * x.v, 0) / W);
+  const shipperN = scored.filter(x => x.s >= 1.5).length;
+  const top = scored.slice(0, 3).map(x => `${x.r.origin}→${x.r.destination} ${fmt1(Number(x.r.distance_km))}km ${fmtWon(Number(x.r.freight))}원`);
+  return { amount, basis: `${shipperN ? `화주 관련 ${shipperN}건 · ` : ""}거리 비슷한 구간 ${scored.length}건 가중평균\n${top.join("\n")}` };
+};
 type Gap = { prev: Trip; km: number | null; approx: boolean; manual: boolean; pending: boolean };
 
 const emptyPlace = (): PlaceVal => ({ name: "", address: null, x: null, y: null });
@@ -213,14 +267,22 @@ function PlaceInput({ label, value, onChange, recent, placeholder, inputRef }: {
   );
 }
 
-const sum = (rows: Trip[]) => ({
+const sum = (rows: Trip[], est?: Map<number, Estimate>) => ({
   dist: rows.reduce((a, t) => a + n0(t.distance_km), 0),
   fuelL: rows.reduce((a, t) => a + n0(t.fuel_liters), 0),
   fuelW: rows.reduce((a, t) => a + n0(t.fuel_amount), 0),
   ureaL: rows.reduce((a, t) => a + n0(t.urea_liters), 0),
   ureaW: rows.reduce((a, t) => a + n0(t.urea_amount), 0),
   freight: rows.reduce((a, t) => a + n0(t.freight), 0),
+  // 예상 운임 (e) — 운임이 비어 있는 구간만
+  freightEst: rows.reduce((a, t) => a + (t.freight == null ? est?.get(t.id)?.amount ?? 0 : 0), 0),
+  estCount: rows.filter(t => t.freight == null && est?.has(t.id)).length,
 });
+// 운임 합계(실제 + 예상) 표시: 예상이 섞이면 "(e)" 표시, 툴팁에 내역
+const freightSumTitle = (s: ReturnType<typeof sum>) =>
+  s.estCount ? `실제 ${fmtWon(s.freight)}원 + 예상 ${fmtWon(s.freightEst)}원 (${s.estCount}건)` : "";
+const EMark = ({ className = "text-amber-600" }: { className?: string }) =>
+  <span className={`text-[10px] font-normal mr-0.5 ${className}`}>(e)</span>;
 
 export default function TruckLogTab({ showToast }: { showToast: (msg: string, type?: "ok" | "err") => void }) {
   // 부모의 showToast는 렌더마다 새로 만들어지므로 ref로 고정해 load 재생성을 막는다
@@ -284,7 +346,7 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
   // 운임을 넣은 구간 — 같은 구간을 새로 입력하면 가장 최근 운임을 자동으로 채운다
   const loadFreightBook = useCallback(async () => {
     const { data } = await supabase.from("truck_trips")
-      .select("trip_date,origin,origin_x,origin_y,destination,dest_x,dest_y,freight")
+      .select("trip_date,origin,origin_x,origin_y,destination,dest_x,dest_y,freight,distance_km")
       .not("freight", "is", null)
       .order("trip_date", { ascending: false }).order("id", { ascending: false }).limit(500);
     setFreightBook((data ?? []) as FreightRow[]);
@@ -341,7 +403,18 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
     trips.forEach(t => { if (!map.has(t.trip_date)) map.set(t.trip_date, []); map.get(t.trip_date)!.push(t); });
     return [...map.entries()];
   }, [trips]);
-  const total = useMemo(() => sum(trips), [trips]);
+  // 예상 운임 (e): 운임이 비어 있는 구간 id → 추정값
+  const estimates = useMemo(() => {
+    const m = new Map<number, Estimate>();
+    trips.forEach(t => {
+      if (t.freight != null) return;
+      const e = estimateFreight(t, freightBook);
+      if (e) m.set(t.id, e);
+    });
+    return m;
+  }, [trips, freightBook]);
+  const total = useMemo(() => sum(trips, estimates), [trips, estimates]);
+  const freightAll = total.freight + total.freightEst;   // 운임 합계 (예상 포함)
   const fuelCost = total.fuelW + total.ureaW;
 
   // 공차 구간: 구간id → 직전 구간과 공차거리 (같은 곳에서 이어지면 없음)
@@ -500,6 +573,9 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
           else set(k, e.target.value);
         }} />
       {k === "freight" && freightInfo && <p className="text-[10px] text-emerald-600 mt-0.5 truncate">{freightInfo}</p>}
+      {k === "freight" && !freightInfo && !form.freight.trim() && editingId != null && estimates.has(editingId) && (
+        <p className="text-[10px] text-amber-600 mt-0.5 truncate" title={estimates.get(editingId)!.basis}>(e) 예상 {fmtWon(estimates.get(editingId)!.amount)}원 · 실제 운임 입력 시 대체</p>
+      )}
     </div>
   );
 
@@ -516,8 +592,10 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
           { k: "⛽ 주유", v: `${fmtWon(total.fuelW)}원`, s: total.fuelL > 0 && moveTotal > 0 ? `연비 ${(moveTotal / total.fuelL).toFixed(2)}` : "",
             t: `${fmt1(total.fuelL)}L` },
           { k: "💧 요소수", v: `${fmtWon(total.ureaW)}원`, s: total.ureaL ? `${fmt1(total.ureaL)}L` : "" },
-          { k: "💰 운임", v: `${fmtWon(total.freight)}원`, s: moveTotal > 0 && total.freight ? `km당 ${fmtWon(total.freight / moveTotal)}` : "" },
-          { k: "운임−유류비", v: `${fmtWon(total.freight - fuelCost)}원`, s: "", t: `유류비(주유+요소수) ${fmtWon(fuelCost)}원` },
+          { k: "💰 운임", v: `${total.estCount ? "(e) " : ""}${fmtWon(freightAll)}원`, s: moveTotal > 0 && freightAll ? `km당 ${fmtWon(freightAll / moveTotal)}` : "",
+            t: freightSumTitle(total) || undefined },
+          { k: "운임−유류비", v: `${total.estCount ? "(e) " : ""}${fmtWon(freightAll - fuelCost)}원`, s: "",
+            t: `유류비(주유+요소수) ${fmtWon(fuelCost)}원${total.estCount ? ` · 운임에 예상 ${total.estCount}건 포함` : ""}` },
         ].map(c => (
           <div key={c.k} title={c.t ?? c.s} className="h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl border border-gray-200 bg-white flex items-center gap-1.5 flex-auto">
             <span className="text-[11px] text-gray-400 whitespace-nowrap">{c.k}</span>
@@ -561,7 +639,7 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
               ) : days.length === 0 ? (
                 <tr><td colSpan={10} className="text-sm text-gray-400 text-center py-10">{month.replace("-", "년 ")}월 운행 기록이 없습니다.</td></tr>
               ) : days.map(([date, rows], di) => {
-                const s = sum(rows);
+                const s = sum(rows, estimates);
                 const band = di % 2 ? "bg-gray-50/60" : "bg-white";
                 return (
                   <React.Fragment key={date}>
@@ -601,7 +679,14 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
                           </td>
                           <td className={`${TDN} bg-orange-50/30`}>{pairCell(t.fuel_liters, t.fuel_amount)}</td>
                           <td className={`${TDN} bg-sky-50/30`}>{pairCell(t.urea_liters, t.urea_amount)}</td>
-                          <td className={`${TDN} bg-emerald-50/30 font-semibold`}>{fmtWon(t.freight)}</td>
+                          {t.freight == null && estimates.has(t.id) ? (
+                            <td className={`${TDN} bg-amber-50/40 text-amber-700/90 italic`}
+                              title={`예상 운임 (실제 운임 입력 전)\n${estimates.get(t.id)!.basis}`}>
+                              <EMark />{fmtWon(estimates.get(t.id)!.amount)}
+                            </td>
+                          ) : (
+                            <td className={`${TDN} bg-emerald-50/30 font-semibold`}>{fmtWon(t.freight)}</td>
+                          )}
                           <td className={`${TD} text-center`} onClick={e => e.stopPropagation()}>
                             <button className="text-gray-300 hover:text-red-500 text-xs" title="삭제" onClick={() => void remove(t.id)}>✕</button>
                           </td>
@@ -615,7 +700,9 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
                       <td className={`${TDN} bg-slate-50`}></td>
                       <td className={`${TDN} text-gray-600`}>{pairCell(s.fuelL, s.fuelW)}</td>
                       <td className={`${TDN} text-gray-600`}>{pairCell(s.ureaL, s.ureaW)}</td>
-                      <td className={`${TDN} text-gray-700 font-semibold`}>{s.freight ? fmtWon(s.freight) : ""}</td>
+                      <td className={`${TDN} text-gray-700 font-semibold`} title={freightSumTitle(s)}>
+                        {s.estCount > 0 && <EMark />}{s.freight + s.freightEst ? fmtWon(s.freight + s.freightEst) : ""}
+                      </td>
                       <td className={TD}></td>
                     </tr>
                   </React.Fragment>
@@ -634,7 +721,9 @@ export default function TruckLogTab({ showToast }: { showToast: (msg: string, ty
                   <td className={`${TF} text-slate-300`}>{fmt1(emptyTotal)}</td>
                   <td className={TF}>{!!total.fuelL && <span className="text-[11px] text-slate-300 mr-1">{fmt1(total.fuelL)}L</span>}{fmtWon(total.fuelW)}</td>
                   <td className={TF}>{!!total.ureaL && <span className="text-[11px] text-slate-300 mr-1">{fmt1(total.ureaL)}L</span>}{fmtWon(total.ureaW)}</td>
-                  <td className={`${TF} font-bold`}>{fmtWon(total.freight)}</td>
+                  <td className={`${TF} font-bold`} title={freightSumTitle(total)}>
+                    {total.estCount > 0 && <EMark className="text-amber-300" />}{fmtWon(freightAll)}
+                  </td>
                   <td className="border border-[#0f172a]"></td>
                 </tr>
               </tfoot>
