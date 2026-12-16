@@ -216,6 +216,8 @@ const NumInput = ({value, onChange, className='', ...rest}: {value:string|number
     onChange={e=>onChange(e.target.value.replace(/[^0-9\-]/g,'').replace(/(?!^)-/g,''))}
     className={`w-full border border-gray-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400 ${className}`}/>;
 };
+// 품명·규격·수량이 모두 빈 행은 '포함' 체크가 남아 있어도(기본 양식 품목을 지운 경우) 출력물에서 빈 행으로 둔다.
+const isBlankItem = (it:Item) => !String(it.name??'').trim() && !String(it.spec??'').trim() && !String(it.qty??'').trim();
 const calcTotal = (items:Item[]) =>
   items.reduce((s,it)=>{ if(!it.price||it.price==='포함') return s; return s+n0(it.price)*(n0(it.qty)||1); },0);
 
@@ -785,6 +787,7 @@ function buildQuoteHTML(type:'battery'|'forklift'|'tire', form:BatteryForm|Forkl
   const defaultLabel = type==='battery'?'배터리':type==='tire'?'타이어':'지게차';
   const typeLabel = form.docTitle?.trim() || defaultLabel;
   const itemRows = [...form.items,...Array(Math.max(0,10-form.items.length)).fill({name:'',spec:'',qty:'',price:''})].map((it,i)=>{
+    if(isBlankItem(it)) it = {name:'',spec:'',qty:'',price:''};
     const inc=it.price==='포함';
     const amt=!inc&&it.price?n0(it.price)*(n0(it.qty)||1):0;
     return `<tr style="background:${i%2===0?'#f8fafc':'#fff'}">
@@ -906,7 +909,8 @@ function downloadBatteryExcel(bf: BatteryForm) {
     ['인도장소', bf.deliveryPlace, '', '거래조건', bf.paymentTerms],
     [],
     ['No.', '품명', '규격', '수량', '단가', '금액'],
-    ...bf.items.map((it, i) => {
+    ...bf.items.map((it0, i) => {
+      const it = isBlankItem(it0) ? {name:'',spec:'',qty:'',price:''} as Item : it0;
       const inc = it.price === '포함';
       const amt = !inc ? n0(it.price)*(n0(it.qty)||1) : 0;
       return [i+1, it.name, it.spec, it.qty || '', inc ? '포함' : (it.price===''?'':n0(it.price)), inc ? '' : (amt || '')];
